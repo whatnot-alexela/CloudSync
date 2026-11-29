@@ -3174,12 +3174,13 @@ class FileDownloader:
                     COALESCE(SUM(fl_status='downloading'),0),
                     COALESCE(SUM({elig}),0),
                     COALESCE(SUM(CASE WHEN {elig} THEN size END),0),
-                    COALESCE(SUM(CASE WHEN fl_status='done' THEN fl_bytes END),0)
+                    COALESCE(SUM(CASE WHEN fl_status='done' THEN fl_bytes END),0),
+                    COALESCE(SUM(CASE WHEN fl_status IN ('queued','downloading') THEN size END),0)
                 FROM files WHERE {scope}"""
             ).fetchone()
             counts = dict(zip(
                 ["files", "media", "dirs", "dirs_unopened", "dirs_crawled", "done", "failed", "queued",
-                 "downloading", "remaining", "remaining_bytes", "done_bytes"], list(r)))
+                 "downloading", "remaining", "remaining_bytes", "done_bytes", "queued_bytes"], list(r)))
             queue = [x[0] for x in c.execute(
                 f"SELECT path FROM files WHERE fl_status='queued' {FL_ORDER} LIMIT ?", (FL_QUEUE_SIZE,))]
             recent_done = [

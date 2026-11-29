@@ -225,6 +225,12 @@ def left_files(c):
     return c["remaining"] + c["queued"] + c["downloading"]
 
 
+def left_bytes(c):
+    """Сколько байт ещё качать — вместе с файлами, которые программа уже взяла в очередь (remaining_bytes их не считает:
+    на паузе очередь возвращается в общий список, и без них остаток скакал бы на размер очереди)."""
+    return c["remaining_bytes"] + c.get("queued_bytes", 0)
+
+
 def download_round(mover=None):
     start_download()
     last_print = 0
@@ -302,9 +308,9 @@ def download_round(mover=None):
             sess = st.get("session") or {}
             took = time.time() - (sess.get("started") or time.time())
             avg = sess.get("bytes", 0) / took if took > 60 and sess.get("bytes") else st["speed"]
-            eta = f", осталось ~{eta_text(c['remaining_bytes'] / avg)}" if avg > 0 and c["remaining_bytes"] else ""
+            eta = f", осталось ~{eta_text(left_bytes(c) / avg)}" if avg > 0 and left_bytes(c) else ""
             log(f"скачано {c['done']} ({human(c['done_bytes'])}), ошибок {c['failed']}, "
-                f"осталось {c['remaining'] + c['queued'] + c['downloading']} ({human(c['remaining_bytes'])}), "
+                f"осталось {left_files(c)} ({human(left_bytes(c))}), "
                 f"скорость {human(st['speed'])}/с{eta}")
 
 
@@ -578,7 +584,7 @@ def report(st, mover=None, dmg=(0, 0, 0)):
               "повтори ту же команду")
     print(f"Скачано:         {c['done']} файлов, {human(c['done_bytes'])}")
     if left_files(c):
-        print(f"Не скачано:      {left_files(c)} файлов, {human(c['remaining_bytes'])}")
+        print(f"Не скачано:      {left_files(c)} файлов, {human(left_bytes(c))}")
     if dmg[0]:
         print(f"  из них повреждены на Диске: {dmg[0]} (потеряно {human(dmg[1])}, дыры заполнены нулями)")
     print(f"Ошибок:          {c['failed']}" + (f" (из них не читаются совсем: {dmg[2]})" if dmg[2] else ""))
@@ -760,7 +766,7 @@ def status():
     print(f"Найдено: файлов {c['files']} (фото/видео {c['media']}), папок {c['dirs']}")
     print(f"Скачивание: {st['state']}{' — ' + st['message'] if st.get('message') else ''}; "
           f"скачано {c['done']} ({human(c['done_bytes'])}), ошибок {c['failed']}, "
-          f"осталось {c['remaining'] + c['queued'] + c['downloading']} ({human(c['remaining_bytes'])})")
+          f"осталось {left_files(c)} ({human(left_bytes(c))})")
     print("Что не скачалось и что повреждено: yandexdl errors")
 
 
