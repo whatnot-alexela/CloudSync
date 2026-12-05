@@ -156,13 +156,11 @@ def main():
         title = (scope[len("/disk/"):] if scope != "/disk" else "/ (весь Диск)") + (
             ", кроме " + ", ".join(f"«{x[len('/disk/'):]}»" for x in excl) if excl else "")
         print(f"Папка: {title}", flush=True)
-        if not rows:
-            print("Скачанных по базе файлов в этой папке нет — удалять нечего.")
-            return 0
 
         # облако — от его папки, соответствующей scope (как в verify); Яндекс — от самой scope
         depth = 0 if scope == "/disk" else scope.count("/") - 1
-        base = "/".join(rows[0][1].split("/")[:depth])
+        # в облаке путь папки — как его записала программа (по первому её файлу); файлов нет — как на Диске
+        base = "/".join(rows[0][1].split("/")[:depth]) if rows else scope[len("/disk/"):] if depth else ""
         ctop = remote_join(a.rclone, base) if base else a.rclone
         yrel_scope = scope[len("/disk"):].strip("/")
         ytop = remote_join(ybase, yrel_scope) if yrel_scope else ybase
@@ -197,13 +195,22 @@ def main():
             else:
                 keep["damaged" if (note or "").startswith("повреждён") else "differ"].append((yrel, ysize))
         other = [(p, v[0][0]) for p, v in ylist.items() if p not in known]
+        # Не через программу (скачан другим способом, или программа о нём не знает), но в облаке по тому же пути лежит
+        # файл того же размера и с тем же md5, что у оригинала, — его тоже можно удалить.
+        same = [(p, sz) for p, sz in other
+                if ylist[p][0][1] and any(s == sz and h == ylist[p][0][1] for s, h in clist.get(p, ()))]
+        if same:
+            ok += same
+            other = [x for x in other if x not in set(same)]
         size = lambda xs: human(sum(s or 0 for _, s in xs))     # noqa: E731
 
         def disk_path(rel):
             return f"{yrel_scope}/{rel}" if yrel_scope else rel
 
         print(f"\nНа Яндексе в этой папке файлов: {len(ylist)} ({size([(p, v[0][0]) for p, v in ylist.items()])})")
-        print(f"\nМОЖНО УДАЛИТЬ — в облаке лежат целыми (размер и md5 как у оригинала): {len(ok)} файлов, {size(ok)}")
+        print(f"\nМОЖНО УДАЛИТЬ — в облаке лежат целыми (размер и md5 как у оригинала): {len(ok)} файлов, {size(ok)}"
+              + (f"\n  (из них {len(same)}, {size(same)} — не через программу: в облаке по тому же пути такой же файл)"
+                 if same else ""))
         print("Остаются на Яндексе:")
         labels = [("damaged", "повреждены (в облаке с дырами)"),
                   ("differ", "в облаке не такие, как оригинал (другой md5 или размер)"),
@@ -232,8 +239,9 @@ def main():
         report = os.path.join(REPORT_DIR, f"{stamp}_проверка.txt")
         with open(report, "w", encoding="utf-8") as f:
             f.write(f"Папка: {title}\nОблако: {ctop}\n\n")
-            for k, text in [("ok", "МОЖНО УДАЛИТЬ — в облаке целые")] + labels:
-                xs = ok if k == "ok" else groups[k]
+            for k, text in [("ok", "МОЖНО УДАЛИТЬ — в облаке целые"),
+                            ("same", "  из них не через программу (в облаке по тому же пути такой же файл)")] + labels:
+                xs = ok if k == "ok" else same if k == "same" else groups[k]
                 f.write(f"== {text}: {len(xs)}\n" + "".join(f"{disk_path(r)}\n" for r, _ in sorted(xs)) + "\n")
             f.write(f"== по базе скачаны, но на Яндексе по этому пути нет: {len(gone)}\n"
                     + "".join(f"{disk_path(r)}\n" for r, _ in sorted(gone)) + "\n")
