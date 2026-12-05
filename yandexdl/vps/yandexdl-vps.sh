@@ -20,7 +20,7 @@
 #                                           скачать заново и склеить с сохранёнными (хуже не станет)
 #   bash yandexdl-vps.sh verify Папка|Ссылка --rclone gdrive:Папка [--exclude Папка]… [--fix]   всё ли скачанное
 #                                           лежит в облаке; --fix — пропавшее поставить на скачивание заново
-#   bash yandexdl-vps.sh missing Папка [--exclude Папка]… [--add]   что есть на Яндексе, но обход не увидел
+#   bash yandexdl-vps.sh missing Папка [--exclude Папка]… [--add] [--unskip]   что на Яндексе есть, а не скачивается
 #                                           (полный список через rclone); --add — добавить, потом fetch --no-crawl
 #   bash yandexdl-vps.sh cleanup Папка --rclone gdrive:Папка [--exclude Папка]… [--delete [--rmdirs]]   что с Яндекса
 #                                           можно удалить: в облаке целое, md5 как у оригинала; --delete — в Корзину
@@ -465,7 +465,7 @@ cmd_cleanup() {
 
 cmd_missing() {
   need_root
-  [ $# -ge 1 ] || die "нужна папка: yandexdl missing / [--exclude Папка]… [--add]"
+  [ $# -ge 1 ] || die "нужна папка: yandexdl missing / [--exclude Папка]… [--add] [--unskip]"
   if [[ " $* " == *" --add "* ]]; then
     wait_api 3 15 || die "программа не отвечает — посмотри yandexdl status"
   fi

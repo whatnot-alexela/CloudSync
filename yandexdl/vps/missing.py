@@ -2,9 +2,11 @@
 Что есть на Яндекс Диске, но чего программа не знает: обход папок в окне программы видит только то, что страница
 Диска успела подгрузить при прокрутке, и в больших папках мог остановиться на первой порции (40 штук). Полный список
 берётся у официального API Диска через rclone, сравнивается с базой программы; с --add недостающие файлы и папки
-добавляются в базу, и дальше их скачивает обычный fetch (с --no-crawl — обход уже не нужен).
+добавляются в базу, и дальше их скачивает обычный fetch (с --no-crawl — обход уже не нужен). Файлы, которые программа
+знает, но когда-то пропустила (pick или вручную), показываются отдельно; --unskip возвращает их в очередь — только те,
+что на Яндексе по этому пути есть.
 
-  missing.py ПАПКА [--yandex YANDEX:] [--exclude ПАПКА]… [--add]
+  missing.py ПАПКА [--yandex YANDEX:] [--exclude ПАПКА]… [--add] [--unskip]
 
 ПАПКА — как у fetch («/» — весь Диск); YANDEX — remote rclone типа yandex (как у cleanup, по умолчанию «yandex:»).
 """
@@ -63,6 +65,7 @@ def main():
     ap.add_argument("--yandex", default="yandex:", metavar="REMOTE:", help="remote rclone с этим Яндекс Диском")
     ap.add_argument("--exclude", action="append", default=[], metavar="ПАПКА")
     ap.add_argument("--add", action="store_true", help="добавить недостающее в базу программы")
+    ap.add_argument("--unskip", action="store_true", help="вернуть в очередь пропущенные раньше (pick), что есть на Яндексе")
     ap.add_argument("--rclone", default="gdrive:Yandex", metavar="ОБЛАКО:ПАПКА", help="только для подсказки fetch")
     a = ap.parse_args()
     try:
@@ -91,8 +94,10 @@ def main():
                 filters += ["--exclude", "/" + cleanup.glob_escape(x[len(scope) + 1:]) + "/**"]
         log(f"читаю полный список на Яндексе ({ytop}) …")
         items = yandex_listing(ytop, filters)
-        known = {p for (p,) in db.execute("SELECT path FROM files WHERE path=? OR substr(path, 1, length(?))=?",
-                                          (scope, scope + "/", scope + "/"))}
+        rows = db.execute("SELECT path, kind='file' AND fl_status='skipped' FROM files "
+                          "WHERE path=? OR substr(path, 1, length(?))=?", (scope, scope + "/", scope + "/")).fetchall()
+        known = {p for p, _ in rows}
+        was_skipped = {p for p, s in rows if s}
         full = lambda rel: scope + "/" + rel                     # noqa: E731
         excluded = lambda p: any(p == x or p.startswith(x + "/") for x in excl)   # noqa: E731
         items = [it for it in items if not excluded(full(it[0]))]
@@ -113,6 +118,7 @@ def main():
         files = [it for it in items if not it[1]]
         new_files = [it for it in files if full(it[0]) not in known]
         new_dirs = [it for it in items if it[1] and full(it[0]) not in known]
+        back = [it for it in files if full(it[0]) in was_skipped]
         print(f"\nНа Яндексе в этой папке файлов: {len(files)} ({human(sum(it[2] or 0 for it in files))}), "
               f"папок: {len(items) - len(files)}")
         print(f"Программа о них не знает (обход их не увидел): {len(new_files)} файлов, "
@@ -125,8 +131,19 @@ def main():
                 print(f"  {n:7d} файлов  {human(b):>9}  {where(k)}")
             if len(groups) > SHOW:
                 print(f"  … и ещё {len(groups) - SHOW} папок")
-        if not new_files and not new_dirs:
-            print("\nПрограмма знает всё, что есть на Яндексе в этой папке.")
+        back_groups = cleanup.by_folder([(it[0], it[2]) for it in back])
+        if back:
+            print(f"\nПропущены раньше (pick или вручную), а на Яндексе есть: {len(back)} файлов, "
+                  f"{human(sum(it[2] or 0 for it in back))}")
+            for k, (n, b) in back_groups[:SHOW]:
+                print(f"  {n:7d} файлов  {human(b):>9}  {where(k)}")
+            if len(back_groups) > SHOW:
+                print(f"  … и ещё {len(back_groups) - SHOW} папок")
+            big = max(back, key=lambda it: it[2] or 0)
+            if (big[2] or 0) >= 5 * 2 ** 30:
+                print(f"  самый большой: {where(big[0])} — {human(big[2])}")
+        if not new_files and not new_dirs and not back:
+            print("\nПрограмма знает всё, что есть на Яндексе в этой папке, и ничего из этого не пропущено.")
             return 0
         excl_args = "".join(f' --exclude "{x[len("/disk/"):]}"' for x in excl)
         target = "/" if scope == "/disk" else scope[len("/disk/"):]
@@ -137,12 +154,31 @@ def main():
             f.write(f"Папка: {title}\nНа Яндексе есть, программа не знает: {len(new_files)} файлов\n\n== по папкам\n")
             f.write("".join(f"{n:7d} файлов  {human(b):>9}  {where(k)}\n" for k, (n, b) in groups))
             f.write("\n== файлы\n" + "".join(f"{where(it[0])}\n" for it in sorted(new_files)))
+            if back:
+                f.write(f"\n\nПропущены раньше, на Яндексе есть: {len(back)} файлов\n\n== по папкам (пропущенные)\n")
+                f.write("".join(f"{n:7d} файлов  {human(b):>9}  {where(k)}\n" for k, (n, b) in back_groups))
+                f.write("\n== пропущенные файлы\n" + "".join(f"{where(it[0])}\n" for it in sorted(back)))
         print(f"\nПолный список: {report}")
 
-        if not a.add:
+        todo_add = a.add and (new_files or new_dirs)
+        todo_back = a.unskip and back
+        if not todo_add and not todo_back:
             yarg = "" if a.yandex in ("yandex", "yandex:") else f" --yandex {a.yandex}"
-            print(f"\nДобавить их в программу (ничего не скачивается) — та же команда с --add:")
-            print(f'  yandexdl missing "{target}"{excl_args}{yarg} --add')
+            flags = (" --add" if new_files or new_dirs else "") + (" --unskip" if back else "")
+            print(f"\nПоставить их на скачивание (сейчас ничего не скачивается) — та же команда с{flags}:")
+            print(f'  yandexdl missing "{target}"{excl_args}{yarg}{flags}')
+            return 0
+
+        if todo_back:
+            n = 0
+            for i in range(0, len(back), BATCH):
+                n += db.executemany("UPDATE files SET fl_status=NULL, fl_error=NULL WHERE path=? AND fl_status='skipped'",
+                                    [(full(it[0]),) for it in back[i:i + BATCH]]).rowcount
+                db.commit()
+            print(f"\nВозвращено в очередь из пропущенных: {n} файлов.")
+        if not todo_add:
+            print("Скачать их (и перенести в облако) — обычный fetch без обхода:")
+            print(f'  yandexdl fetch "{target}"{excl_args} --no-crawl --rclone {a.rclone} --part-gb 2')
             return 0
 
         log(f"добавляю в программу {len(new_files)} файлов и {len(new_dirs)} папок …")
