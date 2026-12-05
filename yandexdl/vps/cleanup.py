@@ -41,15 +41,47 @@ def remote_type(name):
     return None
 
 
-def listing(top, filters, fast=False):
-    """{путь от top: [(размер, md5 или None), …]} — одним вызовом rclone lsjson."""
-    out = rclone("lsjson", "-R", "--files-only", "--hash", "--hash-type", "md5", "--no-mimetype", "--no-modtime",
-                 *(["--fast-list"] if fast else []), *filters, top)
+def listing(top, filters, fast=False, dirs=None):
+    """{путь от top: [(размер, md5 или None), …]} — одним вызовом rclone lsjson. dirs (множество) — туда же
+    сложить пути папок."""
+    out = rclone("lsjson", "-R", *([] if dirs is not None else ["--files-only"]), "--hash", "--hash-type", "md5",
+                 "--no-mimetype", "--no-modtime", *(["--fast-list"] if fast else []), *filters, top)
     res = {}
     for it in json.loads(out or "[]"):
+        if it.get("IsDir"):
+            if dirs is not None:
+                dirs.add(it["Path"])
+            continue
         h = {k.lower(): v for k, v in (it.get("Hashes") or {}).items()}.get("md5")
         res.setdefault(it["Path"], []).append((it.get("Size"), h.lower() if isinstance(h, str) and len(h) == 32 else None))
     return res
+
+
+def empty_dirs(dirs, files, scope, excl):
+    """Верхние из папок (пути от scope), где не осталось ни одного файла: rclone rmdirs такой папки убирает и всё пустое
+    внутри неё. Папку, внутри которой лежит исключённая, не трогаем — rmdirs не смотрит на фильтры."""
+    busy = set()
+    for f in files:
+        d = f.rpartition("/")[0]
+        while d and d not in busy:
+            busy.add(d)
+            d = d.rpartition("/")[0]
+    empty = {d for d in dirs if d not in busy}
+    tops = [d for d in empty if d.rpartition("/")[0] not in empty]
+    return sorted(d for d in tops if not any(x.startswith(f"{scope}/{d}/") for x in excl))
+
+
+def remove_dirs(ytop, tops):
+    """rclone rmdirs каждой папки (в Корзину). Возвращает (убранные, ошибки)."""
+    env = dict(os.environ, RCLONE_YANDEX_HARD_DELETE="false")
+    done, errors, t = [], [], time.time()
+    for d in tops:
+        r = subprocess.run(["rclone", "rmdirs", remote_join(ytop, d)], capture_output=True, text=True, env=env)
+        (done.append(d) if r.returncode == 0 else errors.append(f"{d}: {(r.stderr or '').strip()[-200:]}"))
+        if time.time() - t > PROGRESS_EVERY:
+            t = time.time()
+            log(f"убрано пустых папок {len(done)} из {len(tops)}" + (f", ошибок {len(errors)}" if errors else ""))
+    return done, errors
 
 
 def by_folder(items, depth=2):
@@ -98,6 +130,7 @@ def main():
     ap.add_argument("--yandex", default="yandex:", metavar="REMOTE:", help="remote rclone с этим Яндекс Диском")
     ap.add_argument("--exclude", action="append", default=[], metavar="ПАПКА")
     ap.add_argument("--delete", action="store_true", help="удалить с Яндекса (в Корзину) то, что в облаке целое")
+    ap.add_argument("--rmdirs", action="store_true", help="с --delete: убрать и папки, где не осталось ни одного файла")
     a = ap.parse_args()
     try:
         if public.parse_link(a.target):
@@ -138,7 +171,8 @@ def main():
             if x.startswith(scope + "/"):
                 filters += ["--exclude", "/" + glob_escape(x[len(scope) + 1:]) + "/**"]
         log(f"читаю список файлов на Яндексе ({ytop}) …")
-        ylist = listing(ytop, filters)
+        ydirs = set()
+        ylist = listing(ytop, filters, dirs=ydirs)
         log(f"читаю облако ({ctop}) …")
         clist = listing(ctop, filters, fast=True)
 
@@ -209,44 +243,67 @@ def main():
                     for k, (n, b) in by_folder(xs)) + "\n")
         print(f"\nВсе списки: {report}")
 
-        if not ok:
-            print("Удалять нечего.")
-            return 0
+        excl_args = "".join(f' --exclude "{x[len("/disk/"):]}"' for x in excl)
+        target = "/" if scope == "/disk" else scope[len("/disk/"):]
+        yarg = "" if a.yandex in ("yandex", "yandex:") else f" --yandex {a.yandex}"
+        cmd = f'yandexdl cleanup "{target}"{excl_args} --rclone {a.rclone}{yarg} --delete'
         if not a.delete:
-            excl_args = "".join(f' --exclude "{x[len("/disk/"):]}"' for x in excl)
-            target = "/" if scope == "/disk" else scope[len("/disk/"):]
-            yarg = "" if a.yandex in ("yandex", "yandex:") else f" --yandex {a.yandex}"
-            print(f"\nУдалить эти {len(ok)} файлов с Яндекса (в Корзину) — та же команда с --delete:")
-            print(f'  yandexdl cleanup "{target}"{excl_args} --rclone {a.rclone}{yarg} --delete')
+            if ok:
+                print(f"\nУдалить эти {len(ok)} файлов с Яндекса (в Корзину) — та же команда с --delete:\n  {cmd}")
+            else:
+                print("Файлов для удаления нет.")
+            empty = empty_dirs(ydirs, set(ylist) - {r for r, _ in ok}, scope, excl)
+            if empty:
+                print(f"Папок, где {'после этого ' if ok else ''}не останется ни одного файла: {len(empty)} — "
+                      f"убрать и их: {cmd} --rmdirs")
             return 0
-
-        log(f"удаляю с Яндекса в Корзину {len(ok)} файлов ({size(ok)}) …")
-        rlog = os.path.join(REPORT_DIR, f"{stamp}_удаление.log")
-        done, errors = delete(ytop, [r for r, _ in ok], rlog)
-        sizes = dict(ok)
-        removed = os.path.join(REPORT_DIR, f"{stamp}_удалено.txt")
-        with open(removed, "w", encoding="utf-8") as f:
-            f.write(f"Удалено с Яндекс Диска в Корзину {time.strftime('%Y-%m-%d %H:%M')}: файлы, которые целыми "
-                    f"(md5 как у оригинала) лежат в {ctop}\n\n" + "".join(f"{disk_path(r)}\n" for r in sorted(done)))
-        cloud_copy = remote_join(ctop, f"_удалено_с_Яндекса_{stamp}.txt")
-        try:
-            rclone("copyto", removed, cloud_copy)
-        except Fail as e:
-            cloud_copy = None
-            log(f"список удалённого в облако не положился: {e}")
-        print(f"\nУдалено с Яндекса (в Корзину): {len(done)} файлов, {human(sum(sizes.get(r) or 0 for r in done))}")
-        if len(done) < len(ok):
-            print(f"Не удалилось: {len(ok) - len(done)} — повтори ту же команду (лишнего она не тронет). "
-                  f"Ошибки — в {rlog}")
-            for e in errors[:5]:
-                print(f"    {e[-200:]}")
-        print(f"Список удалённого: {removed}" + (f" и в облаке: {cloud_copy}" if cloud_copy else ""))
-        print("Корзина Яндекса занимает место на Диске, пока её не очистят. Когда убедишься, что в облаке всё есть, "
-              "очисти её на disk.yandex.ru (Корзина → Очистить корзину).")
-        return 0 if len(done) == len(ok) else 1
+        rc, done = 0, []
+        if not ok:
+            print("Файлов для удаления нет.")
+        else:
+            rc, done = delete_files(ok, ytop, ctop, stamp, disk_path, size)
+        if a.rmdirs:
+            tops = empty_dirs(ydirs, set(ylist) - set(done), scope, excl)
+            if tops:
+                log(f"убираю папки, где не осталось ни одного файла: {len(tops)} (вместе с пустыми внутри) …")
+                gone_dirs, errs = remove_dirs(ytop, tops)
+                print(f"Убрано пустых папок (в Корзину): {len(gone_dirs)}" + (
+                    f"; не убралось {len(errs)}, например:\n    " + "\n    ".join(errs[:3]) if errs else ""))
+                rc = rc or (1 if errs else 0)
+            else:
+                print("Пустых папок нет.")
+        return rc
     except Fail as e:
         print(f"Ошибка: {e}", flush=True)
         return 3
+
+
+def delete_files(ok, ytop, ctop, stamp, disk_path, size):
+    """Удалить файлы ok с Яндекса и записать список удалённого. Возвращает (код, удалённые)."""
+    log(f"удаляю с Яндекса в Корзину {len(ok)} файлов ({size(ok)}) …")
+    rlog = os.path.join(REPORT_DIR, f"{stamp}_удаление.log")
+    done, errors = delete(ytop, [r for r, _ in ok], rlog)
+    sizes = dict(ok)
+    removed = os.path.join(REPORT_DIR, f"{stamp}_удалено.txt")
+    with open(removed, "w", encoding="utf-8") as f:
+        f.write(f"Удалено с Яндекс Диска в Корзину {time.strftime('%Y-%m-%d %H:%M')}: файлы, которые целыми "
+                f"(md5 как у оригинала) лежат в {ctop}\n\n" + "".join(f"{disk_path(r)}\n" for r in sorted(done)))
+    cloud_copy = remote_join(ctop, f"_удалено_с_Яндекса_{stamp}.txt")
+    try:
+        rclone("copyto", removed, cloud_copy)
+    except Fail as e:
+        cloud_copy = None
+        log(f"список удалённого в облако не положился: {e}")
+    print(f"\nУдалено с Яндекса (в Корзину): {len(done)} файлов, {human(sum(sizes.get(r) or 0 for r in done))}")
+    if len(done) < len(ok):
+        print(f"Не удалилось: {len(ok) - len(done)} — повтори ту же команду (лишнего она не тронет). "
+              f"Ошибки — в {rlog}")
+        for e in errors[:5]:
+            print(f"    {e[-200:]}")
+    print(f"Список удалённого: {removed}" + (f" и в облаке: {cloud_copy}" if cloud_copy else ""))
+    print("Корзина Яндекса занимает место на Диске, пока её не очистят. Когда убедишься, что в облаке всё есть, "
+          "очисти её на disk.yandex.ru (Корзина → Очистить корзину).")
+    return (0 if len(done) == len(ok) else 1), done
 
 
 if __name__ == "__main__":
