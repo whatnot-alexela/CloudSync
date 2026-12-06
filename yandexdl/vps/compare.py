@@ -121,6 +121,47 @@ class CloudIndex:
         return sorted(p for p in self._by_key.get((rel.rsplit("/", 1)[-1], size), ()) if p != rel and p not in taken)
 
 
+def folder_moves(idx, rels):
+    """Куда в облаке переложили папки — по файлам, скачанным раньше (rels: [(путь от top, размер)]). Папка D → C,
+    если все её файлы, что нашлись в облаке, лежат в одной папке C ≠ D. Возвращает (moves {D: C},
+    split {D: [папки]} — её файлы разложены по разным местам (или часть осталась на месте), seen — папки, у которых
+    есть скачанные раньше файлы, gone — папки, ни один скачанный файл которых в облаке не нашёлся)."""
+    taken = {r for r, _ in rels if r in idx.size}
+    where, seen = {}, set()
+    for rel, size in rels:
+        d = rel.rpartition("/")[0]
+        seen.add(d)
+        if rel in idx.size:
+            where.setdefault(d, set()).add(d)
+            continue
+        to = idx.moved(rel, size, taken)
+        if len(to) == 1:                 # в нескольких местах — сам файл скопировали; о папке это ничего не говорит
+            where.setdefault(d, set()).add(to[0].rpartition("/")[0])
+    moves = {d: next(iter(cs)) for d, cs in where.items() if len(cs) == 1 and d not in cs}
+    split = {d: sorted(cs) for d, cs in where.items() if len(cs) > 1}
+    return moves, split, seen, seen - set(where)
+
+
+def new_place(d, moves, seen):
+    """Куда в облаке класть новый файл из папки d (путь от top), если её или папку выше переложили; None — на старое
+    место. Папку без своих скачанных раньше файлов ведёт ближайшая папка выше — только если ту перенесли целиком
+    (в другое место, а не разложили по папкам внутри неё самой)."""
+    if d in moves:
+        return moves[d]
+    if d in seen:
+        return None
+    parts = d.split("/") if d else []
+    for i in range(len(parts) - 1, -1, -1):
+        a = "/".join(parts[:i])
+        if a in moves:
+            c = moves[a]
+            inside = not a or c.startswith(a + "/")
+            return None if inside else c + "/" + "/".join(parts[i:])
+        if a in seen:
+            return None
+    return None
+
+
 def cloud_md5(path):
     try:
         out = rclone("md5sum", path).split()

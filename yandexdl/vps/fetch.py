@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -407,13 +408,17 @@ class Mover:
     повторно: в её базе они уже done.
     """
 
-    def __init__(self, remote, reserve_gb, part_gb):
+    def __init__(self, remote, reserve_gb, part_gb, follow_moved=False):
         self.remote = remote
         self.reserve = int(reserve_gb * GB)
         self.part = int(part_gb * GB) if part_gb else None
         self.mark = None      # done_bytes на момент последнего переноса
         self.moved = 0        # сколько раз переносили
         self.squeezed = 0     # сколько раз подряд места не хватило даже на недокачанное
+        self.follow = follow_moved
+        self.places = None    # с follow_moved: (moves, seen, что уже лежит в облаке) — см. plan
+        self.placed = 0       # сколько файлов положено к переложенным соседям
+        self.conflicts = []   # там, куда класть, уже лежит файл с тем же именем — положены на старое место
 
     def check(self):
         if ":" not in self.remote:
@@ -429,6 +434,89 @@ class Mover:
         rel = os.path.relpath(local_folder(st), public_base(st) or st["files_dir"]).replace(os.sep, "/")
         base = self.remote if self.remote.endswith(":") else self.remote.rstrip("/") + "/"
         return base + ("" if rel == "." else rel)
+
+    def plan(self, st):
+        """--follow-moved: по скачанным раньше файлам узнать, какие папки в облаке переложили, — новые файлы из них
+        move кладёт к соседям. Считается до загрузки, пока в облаке лежит только старое."""
+        import compare
+        top, scope, excl = self.target(st), st["scope"], st.get("exclude") or []
+        pub = scope.startswith("/public/")
+        sub = scope[len("/public/"):].partition("/")[2] if pub else scope[len("/disk"):].strip("/")
+        cut, depth = (2 if pub else 1), (len(sub.split("/")) if sub else 0)
+        try:
+            db = sqlite3.connect(compare.DB, timeout=60)
+            got = db.execute("SELECT path, fl_file, COALESCE(fl_bytes, size) FROM files WHERE kind='file' AND "
+                             "fl_status='done' AND fl_file IS NOT NULL AND (path=? OR substr(path, 1, length(?))=?)",
+                             (scope, scope + "/", scope + "/")).fetchall()
+            db.close()
+        except sqlite3.Error as e:
+            raise Fail(f"--follow-moved: не прочитать базу программы {compare.DB}: {e}")
+        rels = []
+        for p, f, b in got:
+            parts = f.split("/")[cut:]
+            if len(parts) > depth and not any(p == x or p.startswith(x + "/") for x in excl):
+                rels.append(("/".join(parts[depth:]), b))
+        log(f"смотрю, какие папки переложили в облаке ({top}) …")
+        try:
+            idx = compare.CloudIndex(top)
+        except compare.Fail as e:
+            log(f"(!) облако не прочитать ({str(e)[-200:]}) — новые файлы лягут на старые места")
+            return
+        moves, split, seen, gone = compare.folder_moves(idx, rels)
+        self.places = (moves, seen, set(idx.size))
+        name = lambda d: d or "(прямо в папке)"      # noqa: E731
+        log(f"в облаке переложены папки: {len(moves)} — новые файлы из них положу к соседям")
+        for d, c in sorted(moves.items())[:5]:
+            log(f"    {name(d)}  →  {name(c)}")
+        if split:
+            log(f"(!) папок, чьи файлы в облаке разложены по разным местам: {len(split)} — куда класть новые, "
+                "не угадать: они лягут на старое место, например:")
+            for d, cs in sorted(split.items())[:5]:
+                log(f"    {name(d)}  →  " + ", ".join(map(name, cs[:3])) + (" …" if len(cs) > 3 else ""))
+        if gone:
+            # все скачанные раньше файлы папки в облаке удалили — остальные её файлы туда тоже не нужны: не качаю
+            db = sqlite3.connect(compare.DB, timeout=60)
+            todo = [p for (p,) in db.execute(
+                "SELECT path FROM files WHERE kind='file' AND (fl_status IS NULL OR fl_status='queued') "
+                "AND substr(path, 1, length(?))=?", (scope + "/", scope + "/"))
+                if p[len(scope) + 1:].rpartition("/")[0] in gone
+                and not any(p == x or p.startswith(x + "/") for x in excl)]
+            db.executemany("UPDATE files SET fl_status='skipped' WHERE path=? AND (fl_status IS NULL OR fl_status='queued')",
+                           [(p,) for p in todo])
+            db.commit()
+            db.close()
+            log(f"(!) папок, из которых в облаке удалены все скачанные раньше файлы: {len(gone)} — остальные их "
+                f"файлы не качаю ({len(todo)}, в базе — пропущенные; вернуть: yandexdl missing \"ПАПКА\" --unskip), "
+                "например:")
+            for d in sorted(gone)[:5]:
+                log(f"    {name(d)}")
+
+    def relocate(self, src):
+        """Перед переносом: файлы из переложенных в облаке папок — в ту папку, куда переложили соседей."""
+        import compare
+        moves, seen, cloud = self.places
+        files = []
+        for root, _, names in os.walk(src):
+            files += [os.path.relpath(os.path.join(root, x), src).replace(os.sep, "/")
+                      for x in names if not x.endswith(".part")]
+        files = [x for x in files if x != REPORT_NAME]       # отчёт о повреждённых — всегда в корне папки
+        n = 0
+        for rel in files:
+            d, _, fname = rel.rpartition("/")
+            c = compare.new_place(d, moves, seen)
+            if c is None:
+                continue
+            new = (c + "/" if c else "") + fname
+            if new in cloud or os.path.exists(os.path.join(src, *new.split("/"))):
+                self.conflicts.append(rel)         # там уже лежит файл с этим именем — не затираю, кладу на старое место
+                continue
+            os.makedirs(os.path.dirname(os.path.join(src, *new.split("/"))), exist_ok=True)
+            os.rename(os.path.join(src, *rel.split("/")), os.path.join(src, *new.split("/")))
+            cloud.add(new)
+            n += 1
+        if n:
+            self.placed += n
+            log(f"кладу к переложенным в облаке соседям: {n} файлов")
 
     def need(self, st):
         done = st["counts"]["done_bytes"]
@@ -446,6 +534,8 @@ class Mover:
         n, size = du(src) if os.path.isdir(src) else (0, 0)
         if n:
             dst = self.target(st)
+            if self.places:
+                self.relocate(src)
             log(f"rclone: переношу {n} файлов ({human(size)}) в {dst}")
             for attempt in range(1, 4):     # Google отвечает «слишком много запросов» и т. п. — через пару минут проходит
                 r = subprocess.run(["rclone", "move", src, dst, "--delete-empty-src-dirs", "--exclude", "*.part",
@@ -713,6 +803,8 @@ def run(folder, dest, dump_dir, no_crawl=False, recrawl=False, mover=None, threa
             diagnose.main([dump_dir])
         return 2
 
+    if mover and mover.follow:
+        mover.plan(st)            # до загрузки: в облаке пока только старое
     if mover:
         mover.move(st)            # то, что уже лежит на сервере от прошлых запусков, — сразу в облако
     free = free_bytes(st["files_dir"])
@@ -731,6 +823,12 @@ def run(folder, dest, dump_dir, no_crawl=False, recrawl=False, mover=None, threa
     if mover:
         mover.move(st, final=True)
     report(st, mover, dmg)
+    if mover and mover.places:
+        print(f"Положено к переложенным в облаке соседям: {mover.placed} файлов")
+        if mover.conflicts:
+            print(f"Там уже лежал файл с тем же именем — положены на старое место: {len(mover.conflicts)}, например:")
+            for x in mover.conflicts[:5]:
+                print(f"    {x}")
     msg, c = st.get("message") or "", st["counts"]
     if msg.startswith("Остановился") and "лимит" in msg:
         raise Fail("Яндекс больше не даёт качать по этой ссылке (превышен лимит скачиваний). Обычно лимит снимается "
@@ -785,6 +883,8 @@ def main():
     p.add_argument("--rclone", metavar="ИМЯ:ПАПКА", help="переносить скачанное в облако (rclone move) частями")
     p.add_argument("--reserve-gb", type=float, default=2.0, help="с --rclone: сколько места оставлять свободным")
     p.add_argument("--part-gb", type=float, help="с --rclone: переносить каждые столько скачанных ГБ")
+    p.add_argument("--follow-moved", action="store_true",
+                   help="с --rclone: новые файлы класть туда, куда в облаке переложили их соседей по папке")
     p.add_argument("--threads", type=int, help="сколько файлов качать одновременно (1–8)")
     p.add_argument("--retry-failed", action="store_true", help="ещё раз попробовать файлы, которые не скачались")
     p.add_argument("--exclude", action="append", default=[], metavar="ПАПКА",
@@ -799,7 +899,9 @@ def main():
             return 0
         if not a.folder:
             p.error("--folder обязателен")
-        mover = Mover(a.rclone, a.reserve_gb, a.part_gb) if a.rclone else None
+        if a.follow_moved and not a.rclone:
+            p.error("--follow-moved — только вместе с --rclone")
+        mover = Mover(a.rclone, a.reserve_gb, a.part_gb, a.follow_moved) if a.rclone else None
         return run(a.folder, a.dest, a.dump_dir, no_crawl=a.no_crawl, recrawl=a.recrawl, mover=mover,
                    threads=a.threads, retry_failed=a.retry_failed, exclude=a.exclude)
     except Fail as e:

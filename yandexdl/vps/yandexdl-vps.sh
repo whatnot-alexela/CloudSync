@@ -9,6 +9,7 @@
 #   bash yandexdl-vps.sh fetch Творчество   обойти папку и скачать её (в /root/yandex/Диск/…); «/» — весь Диск;
 #        [--no-crawl] [--rclone gdrive:Папка] [--threads 1]   без обхода; частями в облако; потоки
 #        [--exclude Папка]…                  кроме этой подпапки (путь от корня Диска, можно несколько раз)
+#        [--follow-moved]                    новые файлы — туда, куда в облаке переложили их соседей по папке
 #        повтор той же команды продолжает с места остановки; [--recrawl] — обойти все папки заново
 #        вместо папки — общая ссылка disk.yandex.ru/d/… (или на её подпапку): её файлы, список — без обхода
 #   bash yandexdl-vps.sh pick Папка         оставить в папке только выбранные подпапки и обойти их
@@ -16,8 +17,9 @@
 #   bash yandexdl-vps.sh errors [Папка] [--exclude Папка]…   что не скачалось и что повреждено (и во время загрузки)
 #   bash yandexdl-vps.sh compare Ссылка Папка [--merge Куда Откуда [--partial]]   сверить общую папку со своей копией:
 #                                           что докачать из своей, потом склеить лучшее (см. README)
-#   bash yandexdl-vps.sh repair Папка|Ссылка --rclone gdrive:Папка [--exclude Папка]…   повреждённые файлы —
-#                                           скачать заново и склеить с сохранёнными (хуже не станет)
+#   bash yandexdl-vps.sh repair Папка|Ссылка --rclone gdrive:Папка [--exclude Папка]… [--no-restore]   повреждённые
+#                                           файлы — скачать заново и склеить с сохранёнными (хуже не станет);
+#                                           --no-restore — удалённые в облаке не возвращать
 #   bash yandexdl-vps.sh verify Папка|Ссылка --rclone gdrive:Папка [--exclude Папка]… [--fix]   всё ли скачанное
 #                                           лежит в облаке; --fix — пропавшее поставить на скачивание заново
 #   bash yandexdl-vps.sh missing Папка [--exclude Папка]… [--add] [--unskip]   что на Яндексе есть, а не скачивается
@@ -498,5 +500,5 @@ case "${1:-}" in
   verify)   shift; cmd_verify "$@" ;;
   cleanup)  shift; cmd_cleanup "$@" ;;
   missing)  shift; cmd_missing "$@" ;;
-  *) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

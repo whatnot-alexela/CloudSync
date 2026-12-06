@@ -4,13 +4,14 @@
 остаётся только там, где её нет ни в старой, ни в новой копии; если Яндекс со временем стал отдавать файл целиком —
 файл становится целым.
 
-  repair.py ПАПКА|ССЫЛКА --rclone ОБЛАКО [--exclude ПАПКА]… [--jobs 2]
+  repair.py ПАПКА|ССЫЛКА --rclone ОБЛАКО [--exclude ПАПКА]… [--jobs 2] [--no-restore]
 
 ПАПКА — как у fetch («/» — весь Диск, «Творчество», адрес из браузера), ССЫЛКА — общая папка disk.yandex.ru/d/…;
 ОБЛАКО — то же, что в --rclone у fetch этой папки (gdrive:Yandex для своего Диска, gdrive:Библиотека для ссылки).
 Заново качает программа — тем же загрузчиком со спасением по кускам (POST /api/fl/fetch-copy), мимо очереди;
 облако — через rclone; база программы — напрямую. Прерванный запуск можно повторить: сначала берутся файлы,
-которые давно не пробовали.
+которые давно не пробовали. Файл, которого в облаке нет (ни на месте, ни переложенным), обычно кладётся туда — он,
+видно, не доехал; с --no-restore такие не трогаются: их в облаке удалили и возвращать не надо.
 """
 import argparse
 import hashlib
@@ -107,7 +108,7 @@ class MovedFinder:
         return [remote_join(self.top, m) for m in found]
 
 
-def repair_one(n, row, remote, key, finder=None):
+def repair_one(n, row, remote, key, finder=None, no_restore=False):
     """Один файл: скачать заново, склеить со старой версией из облака, положить лучшее. -> (итог, заметка)."""
     path, size, note, fl_file, raw, rel = row
     tail = fl_file.split("/", 2)[2] if key else fl_file.split("/", 1)[1]
@@ -125,6 +126,8 @@ def repair_one(n, row, remote, key, finder=None):
             if found:                                            # несколько одинаковых копий — чиним все
                 cloud, targets, missing = found[0], found, False
         targets = targets or cloud
+        if missing and no_restore:
+            return "deleted", None
         if missing:
             anchor = remote if key or "/" not in tail else remote_join(remote, tail.split("/", 1)[0])
             if rclone_try("lsjson", "--stat", anchor)[0]:
@@ -174,6 +177,7 @@ def main():
     ap.add_argument("--rclone", required=True, metavar="ОБЛАКО:ПАПКА", help="куда эту папку качал fetch")
     ap.add_argument("--exclude", action="append", default=[], metavar="ПАПКА")
     ap.add_argument("--jobs", type=int, default=2, help="сколько файлов качать заново одновременно")
+    ap.add_argument("--no-restore", action="store_true", help="файлы, которых в облаке нет, не класть (их там удалили)")
     a = ap.parse_args()
     try:
         db = sqlite3.connect(compare.DB, timeout=60)
@@ -207,7 +211,7 @@ def main():
         if not rows:
             return 0
         os.makedirs(WORK, exist_ok=True)
-        done = {"whole": 0, "better": 0, "same": 0, "unreadable": 0, "error": 0, "nocloud": 0, "put": 0}
+        done = {"whole": 0, "better": 0, "same": 0, "unreadable": 0, "error": 0, "nocloud": 0, "put": 0, "deleted": 0}
         nocloud = []
         pending, running, auth_tries, stop, t, n = deque(rows), {}, 0, None, time.time(), 0
         with ThreadPoolExecutor(a.jobs) as ex:
@@ -215,7 +219,7 @@ def main():
                 while pending and not stop and len(running) < a.jobs:
                     n += 1
                     row = pending.popleft()
-                    running[ex.submit(repair_one, n, row, a.rclone, key, finder)] = row
+                    running[ex.submit(repair_one, n, row, a.rclone, key, finder, a.no_restore)] = row
                 finished, _ = wait(running, timeout=60, return_when=FIRST_COMPLETED)
                 auth_hit = False
                 for f in finished:
@@ -262,6 +266,8 @@ def main():
         print(f"Сейчас не читается вовсе:  {done['unreadable']} (сохранённая версия осталась как была)")
         if finder.hits:
             print(f"Нашлись переложенными в облаке (чинились там): {finder.hits}")
+        if done["deleted"]:
+            print(f"Нет в облаке (удалены там) — не трогал: {done['deleted']}")
         if done["put"]:
             print(f"Не было в облаке, положены с дырами: {done['put']} (раньше до облака не доехали)")
         if done["error"]:
