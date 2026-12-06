@@ -127,19 +127,22 @@ def folder_moves(idx, rels):
     split {D: [папки]} — её файлы разложены по разным местам (или часть осталась на месте), seen — папки, у которых
     есть скачанные раньше файлы, gone — папки, ни один скачанный файл которых в облаке не нашёлся)."""
     taken = {r for r, _ in rels if r in idx.size}
-    where, seen = {}, set()
+    where, seen, found = {}, set(), set()
     for rel, size in rels:
         d = rel.rpartition("/")[0]
         seen.add(d)
         if rel in idx.size:
             where.setdefault(d, set()).add(d)
+            found.add(d)
             continue
         to = idx.moved(rel, size, taken)
+        if to:
+            found.add(d)
         if len(to) == 1:                 # в нескольких местах — сам файл скопировали; о папке это ничего не говорит
             where.setdefault(d, set()).add(to[0].rpartition("/")[0])
     moves = {d: next(iter(cs)) for d, cs in where.items() if len(cs) == 1 and d not in cs}
     split = {d: sorted(cs) for d, cs in where.items() if len(cs) > 1}
-    return moves, split, seen, seen - set(where)
+    return moves, split, seen, seen - found
 
 
 def new_place(d, moves, seen):
