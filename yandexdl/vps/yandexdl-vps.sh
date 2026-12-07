@@ -24,9 +24,10 @@
 #                                           лежит в облаке; --fix — пропавшее поставить на скачивание заново
 #   bash yandexdl-vps.sh missing Папка [--exclude Папка]… [--add] [--unskip]   что на Яндексе есть, а не скачивается
 #                                           (полный список через rclone); --add — добавить, потом fetch --no-crawl
-#   bash yandexdl-vps.sh cleanup Папка --rclone gdrive:Папка [--exclude Папка]… [--delete [--rmdirs]]   что с Яндекса
-#                                           можно удалить: в облаке целое, md5 как у оригинала; --delete — в Корзину
-#                                           Яндекса; --rmdirs — и папки, где не осталось ни одного файла
+#   bash yandexdl-vps.sh cleanup Папка --rclone gdrive:Папка [--exclude Папка]… [--anywhere] [--delete [--rmdirs]]
+#                                           что с Яндекса можно удалить: в облаке целое, md5 как у оригинала;
+#                                           --anywhere — копию искать по всей папке в облаке (там перекладывали);
+#                                           --delete — в Корзину Яндекса; --rmdirs — и папки, где не осталось файлов
 #   bash yandexdl-vps.sh diagnose           в каком виде Диск отдаёт списки папок (если файлов 0)
 #   bash yandexdl-vps.sh start|stop|restart|logs
 set -euo pipefail
@@ -500,5 +501,5 @@ case "${1:-}" in
   verify)   shift; cmd_verify "$@" ;;
   cleanup)  shift; cmd_cleanup "$@" ;;
   missing)  shift; cmd_missing "$@" ;;
-  *) sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

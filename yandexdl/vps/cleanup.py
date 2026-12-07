@@ -4,11 +4,13 @@
 файла, поэтому совпадение значит: в облаке байт в байт оригинал). Повреждённые, не скачанные, не найденные в облаке и
 файлы без md5 остаются на Яндексе.
 
-  cleanup.py ПАПКА --rclone ОБЛАКО [--yandex YANDEX:] [--exclude ПАПКА]… [--delete]
+  cleanup.py ПАПКА --rclone ОБЛАКО [--yandex YANDEX:] [--exclude ПАПКА]… [--anywhere] [--delete [--rmdirs]]
 
 ПАПКА — как у fetch («/» — весь Диск); ОБЛАКО — то же, что в --rclone у fetch; YANDEX — remote rclone типа yandex,
 подключённый к этому же Диску (по умолчанию «yandex:», см. README). Без --delete — только проверка и отчёт.
 С --delete файлы уходят в Корзину Яндекса: оттуда их можно вернуть, а место освобождается, когда Корзину очистят.
+С --anywhere такой же файл (тот же размер и md5) ищется по всей папке в облаке, а не только по тому же пути: в облаке
+файлы перекладывали. В списке удалённого у таких указано, где в облаке лежит копия.
 """
 import argparse
 import json
@@ -131,6 +133,8 @@ def main():
     ap.add_argument("--exclude", action="append", default=[], metavar="ПАПКА")
     ap.add_argument("--delete", action="store_true", help="удалить с Яндекса (в Корзину) то, что в облаке целое")
     ap.add_argument("--rmdirs", action="store_true", help="с --delete: убрать и папки, где не осталось ни одного файла")
+    ap.add_argument("--anywhere", action="store_true",
+                    help="такой же файл (размер и md5) искать по всей папке в облаке, а не только по тому же пути")
     a = ap.parse_args()
     try:
         if public.parse_link(a.target):
@@ -174,6 +178,21 @@ def main():
         log(f"читаю облако ({ctop}) …")
         clist = listing(ctop, filters, fast=True)
 
+        # с --anywhere: где в облаке лежит файл с таким размером и md5 (любой путь под ctop)
+        anywhere = {}
+        if a.anywhere:
+            for crel, vs in clist.items():
+                for s_, h in vs:
+                    if h:
+                        anywhere.setdefault((s_, h), crel)
+        elsewhere = {}                                       # путь на Яндексе → где в облаке его копия (другой путь)
+
+        def found(yrel, ysize, ymd5):
+            c = anywhere.get((ysize, ymd5)) if ymd5 else None
+            if c:
+                elsewhere[yrel] = c
+            return bool(c)
+
         ok, known = [], set()
         keep = {k: [] for k in ("damaged", "differ", "nocloud", "nomd5")}
         gone = []
@@ -186,19 +205,22 @@ def main():
                 continue
             ysize, ymd5 = ylist[yrel][0]
             cs = clist.get(crel)
-            if not cs:
+            if cs and ymd5 and any(s == ysize and h == ymd5 for s, h in cs):
+                ok.append((yrel, ysize))
+            elif found(yrel, ysize, ymd5):                   # --anywhere: такой же файл лежит в облаке в другом месте
+                ok.append((yrel, ysize))
+            elif not cs:
                 keep["nocloud"].append((yrel, ysize))
             elif not ymd5 or all(h is None for _, h in cs):
                 keep["nomd5"].append((yrel, ysize))
-            elif any(s == ysize and h == ymd5 for s, h in cs):
-                ok.append((yrel, ysize))
             else:
                 keep["damaged" if (note or "").startswith("повреждён") else "differ"].append((yrel, ysize))
         other = [(p, v[0][0]) for p, v in ylist.items() if p not in known]
         # Не через программу (скачан другим способом, или программа о нём не знает), но в облаке по тому же пути лежит
         # файл того же размера и с тем же md5, что у оригинала, — его тоже можно удалить.
         same = [(p, sz) for p, sz in other
-                if ylist[p][0][1] and any(s == sz and h == ylist[p][0][1] for s, h in clist.get(p, ()))]
+                if ylist[p][0][1] and (any(s == sz and h == ylist[p][0][1] for s, h in clist.get(p, ()))
+                                       or found(p, sz, ylist[p][0][1]))]
         if same:
             ok += same
             other = [x for x in other if x not in set(same)]
@@ -209,8 +231,10 @@ def main():
 
         print(f"\nНа Яндексе в этой папке файлов: {len(ylist)} ({size([(p, v[0][0]) for p, v in ylist.items()])})")
         print(f"\nМОЖНО УДАЛИТЬ — в облаке лежат целыми (размер и md5 как у оригинала): {len(ok)} файлов, {size(ok)}"
-              + (f"\n  (из них {len(same)}, {size(same)} — не через программу: в облаке по тому же пути такой же файл)"
-                 if same else ""))
+              + (f"\n  (из них {len(same)}, {size(same)} — не через программу: в облаке "
+                 f"{'' if a.anywhere else 'по тому же пути '}такой же файл)" if same else "")
+              + (f"\n  (из них {len(elsewhere)}, {size([(r, s_) for r, s_ in ok if r in elsewhere])} — "
+                 "такой же файл лежит в облаке в другой папке)" if elsewhere else ""))
         print("Остаются на Яндексе:")
         labels = [("damaged", "повреждены (в облаке с дырами)"),
                   ("differ", "в облаке не такие, как оригинал (другой md5 или размер)"),
@@ -243,6 +267,10 @@ def main():
                             ("same", "  из них не через программу (в облаке по тому же пути такой же файл)")] + labels:
                 xs = ok if k == "ok" else same if k == "same" else groups[k]
                 f.write(f"== {text}: {len(xs)}\n" + "".join(f"{disk_path(r)}\n" for r, _ in sorted(xs)) + "\n")
+            if elsewhere:
+                f.write(f"== можно удалить: копия в облаке в другой папке (путь на Яндексе  →  в облаке): "
+                        f"{len(elsewhere)}\n" + "".join(f"{disk_path(r)}  →  {c}\n" for r, c in sorted(elsewhere.items()))
+                        + "\n")
             f.write(f"== по базе скачаны, но на Яндексе по этому пути нет: {len(gone)}\n"
                     + "".join(f"{disk_path(r)}\n" for r, _ in sorted(gone)) + "\n")
             for xs, text in ((other, "не скачанные программой"), (gone, "по базе скачаны, но на Яндексе нет")):
@@ -254,7 +282,7 @@ def main():
         excl_args = "".join(f' --exclude "{x[len("/disk/"):]}"' for x in excl)
         target = "/" if scope == "/disk" else scope[len("/disk/"):]
         yarg = "" if a.yandex in ("yandex", "yandex:") else f" --yandex {a.yandex}"
-        cmd = f'yandexdl cleanup "{target}"{excl_args} --rclone {a.rclone}{yarg} --delete'
+        cmd = f'yandexdl cleanup "{target}"{excl_args} --rclone {a.rclone}{yarg}{" --anywhere" if a.anywhere else ""} --delete'
         if not a.delete:
             if ok:
                 print(f"\nУдалить эти {len(ok)} файлов с Яндекса (в Корзину) — та же команда с --delete:\n  {cmd}")
@@ -269,7 +297,7 @@ def main():
         if not ok:
             print("Файлов для удаления нет.")
         else:
-            rc, done = delete_files(ok, ytop, ctop, stamp, disk_path, size)
+            rc, done = delete_files(ok, ytop, ctop, stamp, disk_path, size, elsewhere)
         if a.rmdirs:
             tops = empty_dirs(ydirs, set(ylist) - set(done), scope, excl)
             if tops:
@@ -286,7 +314,7 @@ def main():
         return 3
 
 
-def delete_files(ok, ytop, ctop, stamp, disk_path, size):
+def delete_files(ok, ytop, ctop, stamp, disk_path, size, elsewhere=None):
     """Удалить файлы ok с Яндекса и записать список удалённого. Возвращает (код, удалённые)."""
     log(f"удаляю с Яндекса в Корзину {len(ok)} файлов ({size(ok)}) …")
     rlog = os.path.join(REPORT_DIR, f"{stamp}_удаление.log")
@@ -295,7 +323,9 @@ def delete_files(ok, ytop, ctop, stamp, disk_path, size):
     removed = os.path.join(REPORT_DIR, f"{stamp}_удалено.txt")
     with open(removed, "w", encoding="utf-8") as f:
         f.write(f"Удалено с Яндекс Диска в Корзину {time.strftime('%Y-%m-%d %H:%M')}: файлы, которые целыми "
-                f"(md5 как у оригинала) лежат в {ctop}\n\n" + "".join(f"{disk_path(r)}\n" for r in sorted(done)))
+                f"(md5 как у оригинала) лежат в {ctop}" + (" (у переложенных там — где лежит копия)" if elsewhere else "")
+                + "\n\n" + "".join(f"{disk_path(r)}" + (f"  →  {elsewhere[r]}" if elsewhere and r in elsewhere else "")
+                                   + "\n" for r in sorted(done)))
     cloud_copy = remote_join(ctop, f"_удалено_с_Яндекса_{stamp}.txt")
     try:
         rclone("copyto", removed, cloud_copy)
