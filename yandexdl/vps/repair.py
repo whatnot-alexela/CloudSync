@@ -109,7 +109,11 @@ class MovedFinder:
 
 
 def repair_one(n, row, remote, key, finder=None, no_restore=False):
-    """Один файл: скачать заново, склеить со старой версией из облака, положить лучшее. -> (итог, заметка)."""
+    """Один файл: скачать заново, склеить со старой версией из облака, положить лучшее. -> (итог, заметка).
+    Старых версий бывает несколько: файл в облаке переложили, и с тем же именем и размером он нашёлся в разных папках
+    (его скопировали туда или на Диске он лежал в двух папках, и дыры у копий разные). Копия, которая с новой
+    совпадает везде, где ни у одной нет дыры, — этот же файл: все такие склеиваются вместе, лучшее кладётся во все их
+    места. Копия, которая расходится с новой по содержимому, — другой файл, её не трогаю."""
     path, size, note, fl_file, raw, rel = row
     tail = fl_file.split("/", 2)[2] if key else fl_file.split("/", 1)[1]
     cloud = remote_join(remote, tail)
@@ -118,14 +122,12 @@ def repair_one(n, row, remote, key, finder=None, no_restore=False):
         # Есть ли старая версия там, где её ищем. Нет, и нет даже папки верхнего уровня (или корня ссылки) — папку,
         # видно, качали в другое облако: класть туда нельзя, рядом выросла бы вторая копия. Папка есть, а файла нет —
         # он до облака не доехал или пропал: тогда кладём то, что скачаем сейчас.
-        missing, targets = bool(rclone_try("lsjson", "--stat", cloud)[0]), None
+        missing, cands = bool(rclone_try("lsjson", "--stat", cloud)[0]), [cloud]
         if missing and finder:                                   # переложили в облаке в другую папку — чиним там
             found = finder.find(tail, size)
-            if len(found) > 1 and len({compare.cloud_md5(x) for x in found}) > 1:
-                return "error", f"в облаке есть несколько разных файлов с таким именем и размером — не угадать: {found[0]}"
-            if found:                                            # несколько одинаковых копий — чиним все
-                cloud, targets, missing = found[0], found, False
-        targets = targets or cloud
+            if found:
+                cands, missing = found, False
+        moved = cands != [cloud]
         if missing and no_restore:
             return "deleted", None
         if missing:
@@ -141,28 +143,54 @@ def repair_one(n, row, remote, key, finder=None, no_restore=False):
                 "unreadable" if r.get("unreadable") else "error"
             return kind, r.get("error") or "без объяснения"
         want = compare.original_md5(key, rel) if key else disk_md5(raw)
-        if r.get("note") is None and (not want or file_md5(new) == want):      # Яндекс отдал файл целиком
-            upload(new, targets)
-            return "whole", ("восстановлен при повторе: скачан целиком" + (" (md5 совпал с оригиналом)" if want else "")
-                             + (" — в облаке его не было" if missing else ""))
+        whole = r.get("note") is None and (not want or file_md5(new) == want)       # Яндекс отдал файл целиком
         if missing:                                                              # склеивать не с чем — кладём, что есть
-            upload(new, targets)
+            upload(new, cloud)
+            if whole:
+                return "whole", ("восстановлен при повторе: скачан целиком" + (" (md5 совпал с оригиналом)" if want
+                                 else "") + " — в облаке его не было")
             return "put", f"{r['note']} — в облаке его не было, положен скачанный при повторе"
-        rclone("copyto", cloud, old)
-        got, conflicts = merge(new, old, m)
-        if conflicts:
-            return "error", f"новая и старая копии различаются в {conflicts} местах — это разные версии, не склеиваю"
-        before, after = zero_blocks(old), zero_blocks(m)
+        if whole and not moved:                          # своё место, а файл целый (md5 как у оригинала) — кладём
+            upload(new, cloud)
+            return "whole", "восстановлен при повторе: скачан целиком" + (" (md5 совпал с оригиналом)" if want else "")
+        # одинаковые копии в облаке (тот же md5) — одна группа, качать из неё одну
+        groups = {}
+        for c in cands:
+            groups.setdefault((compare.cloud_md5(c) or c) if len(cands) > 1 else c, []).append(c)
+        mine, before, conflicts = [], [], 0
+        for paths in groups.values():
+            rclone("copyto", paths[0], old)
+            _, diff = merge(new, old, m)
+            if diff:                                     # расходится по содержимому — другой файл (или версия)
+                conflicts = conflicts or diff
+                continue
+            mine.append(paths)
+            before.append(zero_blocks(old))
+            if not whole:
+                os.replace(m, new)                       # копил всё лучшее из совпадающих копий
+        if not mine:
+            if len(cands) == 1:
+                return "error", f"новая и старая копии различаются в {conflicts} местах — это разные версии, не склеиваю"
+            return "error", (f"в облаке {len(cands)} файлов с таким именем и размером, и все расходятся с этим по "
+                             f"содержимому (другие версии) — не трогаю: {cands[0]}")
+        many = sum(map(len, mine))
+        where = f" — положен в {many} мест{'а' if many < 5 else ''} в облаке" if many > 1 else ""
+        if whole:
+            upload(new, [p for paths in mine for p in paths])
+            return "whole", ("восстановлен при повторе: скачан целиком" + (" (md5 совпал с оригиналом)" if want
+                             else "") + where)
+        got, after = file_md5(new), zero_blocks(new)
         if want and got == want:
-            upload(m, targets)
-            return "whole", "восстановлен при повторе: склеен из старой и новой копий, md5 совпал с оригиналом"
-        if after < before:
-            upload(m, targets)
-            if after == 0 and not want:
-                return "whole", "восстановлен при повторе: дыр не осталось (сверить не с чем — md5 Диск не сообщил)"
-            return "better", (f"повреждён: потеряно {after * BLOCK} из {size} байт (примерно) — дыр стало меньше "
-                              f"при повторе, было {lost_of(note) or before * BLOCK}")
-        return "same", None
+            upload(new, [p for paths in mine for p in paths])
+            return "whole", "восстановлен при повторе: склеен из старой и новой копий, md5 совпал с оригиналом" + where
+        better = [p for paths, b in zip(mine, before) if after < b for p in paths]
+        if not better:
+            return "same", None
+        upload(new, better)
+        if after == 0 and not want:
+            return "whole", "восстановлен при повторе: дыр не осталось (сверить не с чем — md5 Диск не сообщил)" + where
+        return "better", (f"повреждён: потеряно {after * BLOCK} из {size} байт (примерно) — дыр стало меньше "
+                          f"при повторе, было {lost_of(note) or min(before) * BLOCK}")
     except Fail as e:
         return "error", str(e)
     finally:
