@@ -30,6 +30,9 @@
 #                                           --delete — в Корзину Яндекса; --rmdirs — и папки, где не осталось файлов
 #   bash yandexdl-vps.sh dupes [gdrive:] [--exclude Папка]… [--min-size 1M]   дубли в облаке по содержимому
 #                                           (одинаковые размер и md5, где бы ни лежали) — только список, ничего не трогает
+#   bash yandexdl-vps.sh unlim [--to Папка] [--copy]   безлимит («Фото» → «Безлимит»; API и rclone его не видят):
+#                                           список; --copy — скопировать на Яндексе в обычную папку (по умолчанию
+#                                           «Безлимит»), дальше её переносят missing --add и fetch, как любую
 #   bash yandexdl-vps.sh diagnose           в каком виде Диск отдаёт списки папок (если файлов 0)
 #   bash yandexdl-vps.sh start|stop|restart|logs
 set -euo pipefail
@@ -366,10 +369,11 @@ cmd_status() {
   journalctl -u yandexdl-fetch -n 8 -o cat --no-pager -q || true
   # сверка со своей копией (compare … --merge), повтор повреждённых (repair), чистка Яндекса — если запускались
   local u what
-  for u in yandexdl-merge yandexdl-repair yandexdl-missing yandexdl-cleanup yandexdl-dupes; do
+  for u in yandexdl-merge yandexdl-repair yandexdl-missing yandexdl-cleanup yandexdl-dupes yandexdl-unlim; do
     case $u in
       yandexdl-merge) what="Сверка" ;; yandexdl-repair) what="Повтор повреждённых" ;;
       yandexdl-missing) what="Сверка списка с Яндексом" ;; yandexdl-dupes) what="Поиск дублей" ;;
+      yandexdl-unlim) what="Безлимит" ;;
       *) what="Чистка Яндекса" ;;
     esac
     if systemctl is-active -q "$u"; then
@@ -474,6 +478,11 @@ cmd_dupes() {
   run_bg yandexdl-dupes dupes.py "Поиск дублей" "$@"      # список всего облака с md5 — минуты
 }
 
+cmd_unlim() {
+  need_root
+  run_bg yandexdl-unlim unlim.py "Безлимит" "$@"      # лента «Фото» и копирование на Яндексе — минуты, бывает час
+}
+
 cmd_missing() {
   need_root
   [ $# -ge 1 ] || die "нужна папка: yandexdl missing / [--exclude Папка]… [--add] [--unskip]"
@@ -510,5 +519,6 @@ case "${1:-}" in
   cleanup)  shift; cmd_cleanup "$@" ;;
   missing)  shift; cmd_missing "$@" ;;
   dupes)    shift; cmd_dupes "$@" ;;
-  *) sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  unlim)    shift; cmd_unlim "$@" ;;
+  *) sed -n '2,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
