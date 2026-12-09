@@ -30,9 +30,10 @@
 #                                           --delete — в Корзину Яндекса; --rmdirs — и папки, где не осталось файлов
 #   bash yandexdl-vps.sh dupes [gdrive:] [--exclude Папка]… [--min-size 1M]   дубли в облаке по содержимому
 #                                           (одинаковые размер и md5, где бы ни лежали) — только список, ничего не трогает
-#   bash yandexdl-vps.sh unlim [--to Папка] [--copy]   безлимит («Фото» → «Безлимит»; API и rclone его не видят):
-#                                           список; --copy — скопировать на Яндексе в обычную папку (по умолчанию
-#                                           «Безлимит»), дальше её переносят missing --add и fetch, как любую
+#   bash yandexdl-vps.sh unlim [--to Папка] [--copy|--delete]   безлимит («Фото» → «Безлимит»; API и rclone его
+#                                           не видят): список; --copy — скопировать на Яндексе в обычную папку («Безлимит»),
+#                                           дальше её переносят missing --add и fetch; --delete — из безлимита в Корзину
+#                                           то, что в облаке целое (размер и md5)
 #   bash yandexdl-vps.sh diagnose           в каком виде Диск отдаёт списки папок (если файлов 0)
 #   bash yandexdl-vps.sh start|stop|restart|logs
 set -euo pipefail
@@ -520,5 +521,5 @@ case "${1:-}" in
   missing)  shift; cmd_missing "$@" ;;
   dupes)    shift; cmd_dupes "$@" ;;
   unlim)    shift; cmd_unlim "$@" ;;
-  *) sed -n '2,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

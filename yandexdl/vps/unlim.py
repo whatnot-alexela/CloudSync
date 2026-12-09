@@ -7,11 +7,15 @@
 «Безлимит». Оригиналы в безлимите остаются. Дальше эту папку, как любую другую, переносят в облако missing --add и
 fetch, а cleanup потом убирает с Яндекса перенесённые копии.
 
-  unlim.py [--to ПАПКА] [--copy] [--batch N] [--yandex YANDEX:] [--rclone ОБЛАКО:ПАПКА]
+С --delete оригиналы удаляются из безлимита в Корзину Яндекса — только те, у которых в облаке (--rclone, по умолчанию
+gdrive:Yandex, по всей папке) лежит файл того же размера и с тем же md5, что Яндекс помнит у оригинала (md5 — из ленты,
+из ссылки на оригинал или у копии в папке --to). Корзину команда не трогает.
 
-Без --copy — только список и сводка. Повтор с --copy копирует лишь то, чего в папке ещё нет (по имени и размеру).
-YANDEX — remote rclone с этим Диском (по умолчанию «yandex:»): через него видно, что уже скопировано.
---rclone — только для подсказки следующих команд.
+  unlim.py [--to ПАПКА] [--copy | --delete] [--batch N] [--yandex YANDEX:] [--rclone ОБЛАКО:ПАПКА]
+
+Без --copy и --delete — только список и сводка (и сверка с облаком). Повтор с --copy копирует лишь то, чего в папке ещё
+нет (по имени и размеру) и нет в облаке. YANDEX — remote rclone с этим Диском (по умолчанию «yandex:»): через него
+видно, что уже скопировано.
 """
 import argparse
 import json
@@ -25,6 +29,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cleanup  # noqa: E402
@@ -220,6 +225,13 @@ def add_item(files, it):
     md5 = meta.get("md5")
     if isinstance(md5, str) and len(md5) == 32:
         f["md5"] = md5.lower()
+    if not f["md5"]:
+        # md5 нет в meta — он же стоит в ссылке на оригинал (etag=…)
+        for sz in meta.get("sizes") or []:
+            if isinstance(sz, dict) and sz.get("name") in ("ORIGINAL", "FILE") and isinstance(sz.get("url"), str):
+                e = (parse_qs(urlparse(sz["url"]).query).get("etag") or [""])[0].lower()
+                if re.fullmatch(r"[0-9a-f]{32}", e):
+                    f["md5"] = e
     mt = meta.get("mediatype") or it.get("mediatype")
     if mt in ("image", "video"):
         f["video"] = mt == "video"
@@ -335,12 +347,13 @@ def present(rel, f, there):
     return True
 
 
-def copy_files(web, ops, batch):
-    """Поставить копирование на Яндексе. Возвращает (принято, уже были, Counter ошибок, [(src, dst)] с ошибкой).
-    Яндекс держит немного копирований одновременно: на «TooManyExecuting» ждём, пока его очередь разойдётся,
-    и повторяем только эти операции."""
+def bulk(web, method, ops, batch, make, skip, what):
+    """Поставить операции на Яндексе пачками (копирует и удаляет Яндекс сам, в фоне). ops — кортежи, make(op) — сама
+    операция для запроса, skip(текст ошибки) — True, если делать уже нечего (файл уже скопирован / уже удалён).
+    Возвращает (принято, пропущено, Counter ошибок, [op] с ошибкой). Яндекс держит немного операций одновременно:
+    на «TooManyExecuting» ждём, пока его очередь разойдётся, и повторяем только их."""
     pending, i, total = list(ops), 0, len(ops)
-    ok = exists = 0
+    ok = skipped = 0
     errors, failed = Counter(), []
     cool, t0 = 0, time.monotonic()
 
@@ -351,14 +364,14 @@ def copy_files(web, ops, batch):
             return False
         wait = min(60, COOL * cool)
         if cool == 1 or cool % 5 == 0:
-            log(f"у Яндекса очередь копирований заполнена — жду {wait:.0f} с")
+            log(f"у Яндекса очередь операций заполнена — жду {wait:.0f} с")
         time.sleep(wait)
         return True
 
     while i < len(pending):
         chunk = pending[i:i + batch]
         try:
-            res = web.api("mpfs/bulk-async-copy", {"operations": [{"src": s, "dst": d} for s, d in chunk]})
+            res = web.api(method, {"operations": [make(op) for op in chunk]})
         except ApiError as e:
             t = str(e).lower()
             if "too many items" in t and len(chunk) > 1:
@@ -373,20 +386,20 @@ def copy_files(web, ops, batch):
             continue
         throttled = []
         if isinstance(res, list) and res:
-            for (s, d), r in zip(chunk, res):
+            for op, r in zip(chunk, res):
                 err = r.get("error") if isinstance(r, dict) else None
                 if not err:
                     ok += 1
                     continue
-                t = json.dumps(err, ensure_ascii=False)
-                if "toomanyexecuting" in t.lower():
-                    throttled.append((s, d))
-                elif any(x in t.lower() for x in ("already exist", "exists", "уже")):
-                    exists += 1
+                t = json.dumps(err, ensure_ascii=False).lower()
+                if "toomanyexecuting" in t:
+                    throttled.append(op)
+                elif skip(t):
+                    skipped += 1
                 else:
                     title = (err.get("title") or err.get("code") or t) if isinstance(err, dict) else t
                     errors[str(title)[:90]] += 1
-                    failed.append((s, d))
+                    failed.append(op)
             ok += max(0, len(chunk) - len(res))
         else:
             ok += len(chunk)       # ответ без списка по операциям: всё принято
@@ -394,15 +407,31 @@ def copy_files(web, ops, batch):
         if throttled:
             pending[i:i] = throttled
             if not wait_queue():
-                errors["очередь копирований Яндекса долго не освобождается"] += len(pending) - i
+                errors["очередь операций Яндекса долго не освобождается"] += len(pending) - i
                 failed += pending[i:]
                 break
         else:
             cool = 0
         if time.monotonic() - t0 > PROGRESS_EVERY:
             t0 = time.monotonic()
-            log(f"поставлено копирований: {ok + exists} из {total}" + (f", ошибок {len(failed)}" if failed else ""))
-    return ok, exists, errors, failed
+            log(f"поставлено {what}: {ok + skipped} из {total}" + (f", ошибок {len(failed)}" if failed else ""))
+    return ok, skipped, errors, failed
+
+
+def copy_files(web, ops, batch):
+    return bulk(web, "mpfs/bulk-async-copy", ops, batch, lambda o: {"src": o[0], "dst": o[1]},
+                lambda t: any(x in t for x in ("already exist", "exists", "уже")), "копирований")
+
+
+def delete_files(web, paths, batch):
+    """В Корзину Яндекса (как кнопка «Удалить» на сайте; Корзину не трогаем)."""
+    return bulk(web, "mpfs/bulk-async-delete", [(p,) for p in paths], batch, lambda o: {"src": o[0]},
+                lambda t: '"code": 71' in t or "not found" in t or "notfound" in t, "удалений")
+
+
+def cloud_index(remote):
+    """{(размер, md5)} всех файлов в облаке под remote — одним списком rclone."""
+    return {(sz, h) for vs in cleanup.listing(remote, [], fast=True).values() for sz, h in vs if h}
 
 
 def settle(ytop, todo_rels):
@@ -421,6 +450,32 @@ def settle(ytop, todo_rels):
             return there
 
 
+def delete_unlim(web, unl, incloud, cloud_err, batch, remote):
+    """--delete: из безлимита в Корзину — только файлы, у которых в облаке есть такой же (размер и md5)."""
+    if cloud_err:
+        raise Fail(f"облако {remote} не прочиталось — без сверки с ним ничего не удаляю")
+    keep = sorted(set(unl) - incloud)
+    if not incloud:
+        print("\nУдалять нечего: ни одного файла безлимита нет в облаке с тем же размером и md5.")
+        return 0
+    targets = sorted(incloud)
+    tsize = sum(unl[r]["size"] or 0 for r in targets)
+    log(f"удаляю из безлимита {len(targets)} {plural(len(targets), 'файл', 'файла', 'файлов')} ({human(tsize)}) — "
+        "в Корзину Яндекса …")
+    ok, gone, errors, failed = delete_files(web, [UNLIM + r for r in targets], batch)
+    print(f"\nПоставлено на удаление: {ok}" + (f", их уже не было: {gone}" if gone else "")
+          + (f", ошибок: {len(failed)}" if failed else ""))
+    for e, n in errors.most_common(SHOW):
+        print(f"  {n:6d}  {e}")
+    if keep:
+        print(f"Остаются в безлимите (в облаке нет такого же файла или не сверить): {len(keep)}, например:")
+        for r in keep[:SHOW]:
+            print(f"  {r}")
+    print("Удаляет Яндекс в фоне, обычно за минуты. Что осталось — покажет та же команда без --delete: yandexdl unlim\n"
+          "Удалённое лежит в Корзине Яндекса: оттуда его можно вернуть, пока Корзину не очистили.")
+    return 0 if not failed else 1
+
+
 def plural(n, one, few, many):
     n10, n100 = n % 10, n % 100
     return one if n10 == 1 and n100 != 11 else few if 2 <= n10 <= 4 and not 12 <= n100 <= 14 else many
@@ -432,7 +487,10 @@ def main():
     ap.add_argument("--copy", action="store_true", help="скопировать (на стороне Яндекса) то, чего в папке ещё нет")
     ap.add_argument("--batch", type=int, default=10, help=f"копирований в одном запросе (1–{COPY_MAX})")
     ap.add_argument("--yandex", default="yandex:", metavar="REMOTE:", help="remote rclone с этим Яндекс Диском")
-    ap.add_argument("--rclone", default="gdrive:Yandex", metavar="ОБЛАКО:ПАПКА", help="только для подсказки fetch")
+    ap.add_argument("--delete", action="store_true",
+                    help="удалить из безлимита (в Корзину Яндекса) то, что целым лежит в облаке (тот же размер и md5)")
+    ap.add_argument("--rclone", default="gdrive:Yandex", metavar="ОБЛАКО:ПАПКА",
+                    help="облако, куда переносили (с ним сверка для --delete; и для подсказки fetch)")
     ap.add_argument("--dump", action="store_true", help="сохранить первые ответы Диска (для разбора, если что-то не так)")
     a = ap.parse_args()
     try:
@@ -440,6 +498,8 @@ def main():
         to = to[len("disk:"):].strip("/") if to.startswith("disk:") else to
         if not to or any(x in (".", "..") for x in to.split("/")):
             raise Fail("--to: нужна папка на Диске, например «Безлимит»")
+        if a.copy and a.delete:
+            raise Fail("--copy и --delete — по отдельности: сначала копия и перенос в облако, потом удаление")
         batch = max(1, min(COPY_MAX, a.batch))
         yname = a.yandex.split(":", 1)[0]
         ybase = a.yandex if ":" in a.yandex else a.yandex + ":"
@@ -479,44 +539,80 @@ def main():
         if other:
             print(f"Ещё в ленте {other} фото и видео из обычных папок Диска — их не трогаю (их видит fetch)")
         if not unl:
-            print("\nКопировать нечего.")
+            print("\nВ безлимите пусто — копировать и удалять нечего.")
             return 0
 
         log(f"смотрю, что уже есть в «{to}» на Яндексе …")
         there = dest_listing(ytop)
         state = {rel: present(rel, f, there) for rel, f in unl.items()}
-        have = [r for r, s in state.items() if s is True]
-        clash = sorted(r for r, s in state.items() if s == "conflict")
-        todo = sorted(r for r, s in state.items() if s is False)
+
+        # что уже лежит в облаке байт в байт (тот же размер и md5): такое копировать незачем, а оригинал можно удалить
+        md5s = {}
+        for rel, f in unl.items():
+            h = f["md5"]
+            if not h and state[rel] is True and there[rel][0] == f["size"]:
+                h = there[rel][1]            # md5 копии, которую Яндекс сделал из этого файла
+            md5s[rel] = h if f["size"] is not None else None
+        nomd5 = sorted(r for r, h in md5s.items() if not h)
+        incloud, cloud_err = set(), None
+        log(f"сверяю с облаком {a.rclone} (размер и md5, по всей папке) …")
+        try:
+            idx = cloud_index(a.rclone)
+            incloud = {r for r, h in md5s.items() if h and (unl[r]["size"], h) in idx}
+        except Fail as e:
+            cloud_err = str(e)
+
+        have = [r for r, s_ in state.items() if s_ is True]
+        clash = sorted(r for r, s_ in state.items() if s_ == "conflict" and r not in incloud)
+        todo = sorted(r for r, s_ in state.items() if s_ is False and r not in incloud)
         tsize = sum(unl[r]["size"] or 0 for r in todo)
         print(f"\nПапка «{to}» на Яндексе: уже скопировано {len(have)}, "
-              f"копировать {len(todo)} {plural(len(todo), 'файл', 'файла', 'файлов')}, {human(tsize)}")
+              f"копировать {len(todo)} {plural(len(todo), 'файл', 'файла', 'файлов')}, {human(tsize)}"
+              + (" (что уже в облаке, не копирую)" if incloud and todo else ""))
         if clash:
             print(f"  (!) {len(clash)} — в папке уже лежит другой файл с тем же именем, их не трогаю, например:")
             for r in clash[:SHOW]:
                 print(f"      {r}")
+        if cloud_err:
+            print(f"Облако {a.rclone} не прочиталось: {cloud_err}")
+        else:
+            print(f"В облаке ({a.rclone}) уже лежат такие же (размер и md5): {len(incloud)} из {len(unl)}"
+                  + (f"; без md5 — не сверить: {len(nomd5)}" if nomd5 else ""))
 
         os.makedirs(cleanup.REPORT_DIR, exist_ok=True)
         report = os.path.join(cleanup.REPORT_DIR, time.strftime("%Y-%m-%d_%H%M%S") + "_безлимит.txt")
         with open(report, "w", encoding="utf-8") as f:
-            f.write(f"Безлимит: {len(unl)} файлов, {human(size)}; папка на Диске: «{to}»\n"
-                    "состояние  размер  путь в безлимите\n")
+            f.write(f"Безлимит: {len(unl)} файлов, {human(size)}; папка на Диске: «{to}»; облако: {a.rclone}\n"
+                    "в папке  в облаке  размер  путь в безлимите\n")
             for rel in sorted(unl):
-                st = {True: "есть", False: "копировать", "conflict": "занято_имя"}[state[rel]]
-                f.write(f"{st}\t{unl[rel]['size'] if unl[rel]['size'] is not None else '?'}\t{rel}\n")
+                st = {True: "есть", False: "не_нужно" if rel in incloud else "копировать",
+                      "conflict": "занято_имя"}[state[rel]]
+                cl = "есть" if rel in incloud else "?" if cloud_err or rel in nomd5 else "нет"
+                f.write(f"{st}\t{cl}\t{unl[rel]['size'] if unl[rel]['size'] is not None else '?'}\t{rel}\n")
         print(f"Полный список: {report}")
 
         nxt = (f'\nДальше — как с обычной папкой:\n'
                f'  yandexdl missing "{to}" --add\n'
                f'  yandexdl fetch "{to}" --no-crawl --rclone {a.rclone} --part-gb 2\n'
                f'  yandexdl cleanup "{to}" --rclone {a.rclone}      (проверка; потом то же с --delete --rmdirs)')
+        to_arg = f' --to "{to}"' if to != "Безлимит" else ""
+        rc_arg = f" --rclone {a.rclone}" if a.rclone != "gdrive:Yandex" else ""
+        if a.delete:
+            return delete_unlim(web, unl, incloud, cloud_err, batch, a.rclone)
+        if not a.copy:
+            if todo:
+                print("\nСкопировать их на Яндексе в эту папку (на сервер ничего не качается, оригиналы в безлимите "
+                      "остаются; место на Диске займут) — та же команда с --copy:")
+                print(f"  yandexdl unlim{to_arg} --copy")
+            elif len(incloud) < len(unl):
+                print("\nВсё уже скопировано." + nxt)
+            if incloud:
+                print(f"\nУдалить из безлимита (в Корзину Яндекса) {len(incloud)} "
+                      f"{plural(len(incloud), 'файл', 'файла', 'файлов')}, которые целыми лежат в облаке:")
+                print(f"  yandexdl unlim{rc_arg} --delete")
+            return 0
         if not todo:
             print("\nВсё уже скопировано." + nxt)
-            return 0
-        if not a.copy:
-            print("\nСкопировать их на Яндексе в эту папку (на сервер ничего не качается, оригиналы в безлимите "
-                  "остаются; место на Диске займут) — та же команда с --copy:")
-            print("  yandexdl unlim" + (f' --to "{to}"' if to != "Безлимит" else "") + " --copy")
             return 0
 
         subdirs = sorted({r.rpartition("/")[0] for r in todo if "/" in r})
