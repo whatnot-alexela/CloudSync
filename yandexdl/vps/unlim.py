@@ -648,6 +648,10 @@ def main():
             for r in left[:SHOW]:
                 print(f"  {r}")
             print("Повтори ту же команду чуть позже — она докопирует только недостающее.")
+        if any(not md5s[r] for r in todo):
+            print("\nУ части скопированных раньше не было md5 (у видео лента его не даёт), у копий он есть — сначала "
+                  "сверь с облаком: yandexdl unlim\nЧто там окажется «уже лежат такие же», переносить не нужно, "
+                  "а только удалить (unlim --delete, потом cleanup).")
         print(nxt)
         return 0 if not left else 1
     except Fail as e:
