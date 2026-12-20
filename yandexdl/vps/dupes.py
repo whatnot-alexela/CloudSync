@@ -24,6 +24,7 @@ from itertools import combinations
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cleanup  # noqa: E402
+from cleanup import drive_limited  # noqa: E402
 from compare import Fail, human, log  # noqa: E402
 
 SHOW = 10
@@ -76,6 +77,10 @@ def main():
         filters = []
         for x in a.exclude:
             filters += ["--exclude", "/" + cleanup.glob_escape(x.strip("/")) + "/**"]
+        limited = drive_limited(top)
+        if limited:
+            limited += " Дубли среди таких файлов этот отчёт не покажет."
+            print(limited, flush=True)
         log(f"читаю список файлов {top} с md5 — на сотнях тысяч файлов это несколько минут …")
         files = cloud_files(top, filters)
         nomd5 = sum(1 for _, s, h in files if not h and (s or 0) > 0)
@@ -141,7 +146,7 @@ def main():
                    f"Файлов: {len(files)} ({human(total)}); не сравнивались: без md5 (Google Документы и т. п.) "
                    f"{nomd5}, пустые {empty}" + (f", меньше {human(a.min_size)} {small}" if a.min_size > 1 else "")
                    + f"\nГрупп одинаковых файлов: {len(dup)}; лишних копий: {extra}; лишнего места: {human(waste)} "
-                   "(если в каждой группе оставить одну копию)")
+                   "(если в каждой группе оставить одну копию)" + (f"\n\n{limited}" if limited else ""))
         print("\n" + summary)
         if not dup:
             print("\nДублей по содержимому нет.")

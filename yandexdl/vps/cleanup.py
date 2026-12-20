@@ -43,6 +43,30 @@ def remote_type(name):
     return None
 
 
+FULL_SCOPES = {"drive", "drive.readonly", "drive.metadata.readonly"}   # с ними rclone видит весь Google Drive
+
+
+def drive_limited(top):
+    """Если top — Google Drive, подключённый с ограниченным доступом (scope drive.file / drive.appfolder), rclone видит
+    в нём только то, что загрузил сам: текст предупреждения. Иначе (или если не понять) — None."""
+    name = top.split(":", 1)[0]
+    try:
+        r = subprocess.run(["rclone", "config", "dump"], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        conf = json.loads(r.stdout or "{}").get(name) or {}
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None
+    if not isinstance(conf, dict) or conf.get("type") != "drive":
+        return None
+    scopes = {s.strip() for s in str(conf.get("scope") or "").split(",") if s.strip()}
+    if not scopes or scopes & FULL_SCOPES:                # пусто — по умолчанию полный доступ
+        return None
+    return (f"Внимание: у подключения «{name}:» доступ «{', '.join(sorted(scopes))}» — rclone видит в Google Drive "
+            f"только то, что загрузил сам. Файлы и папки, залитые через браузер или другими программами, для него не "
+            f"существуют. Полный доступ: rclone config → e → {name} → scope = drive и войти в Google заново "
+            f"(README, «Доступ rclone к Google Drive»).")
+
+
 def listing(top, filters, fast=False, dirs=None):
     """{путь от top: [(размер, md5 или None), …]} — одним вызовом rclone lsjson. dirs (множество) — туда же
     сложить пути папок."""
@@ -160,6 +184,11 @@ def main():
         title = (scope[len("/disk/"):] if scope != "/disk" else "/ (весь Диск)") + (
             ", кроме " + ", ".join(f"«{x[len('/disk/'):]}»" for x in excl) if excl else "")
         print(f"Папка: {title}", flush=True)
+        limited = drive_limited(a.rclone) if a.anywhere else None
+        if limited:
+            limited += (" Копию в таких папках --anywhere не найдёт: файл будет числиться «нет в облаке» и останется "
+                        "на Яндексе (лишнего не удалит).")
+            print("\n" + limited + "\n", flush=True)
 
         # облако — от его папки, соответствующей scope (как в verify); Яндекс — от самой scope
         depth = 0 if scope == "/disk" else scope.count("/") - 1
@@ -262,7 +291,7 @@ def main():
         stamp = time.strftime("%Y-%m-%d_%H%M%S")
         report = os.path.join(REPORT_DIR, f"{stamp}_проверка.txt")
         with open(report, "w", encoding="utf-8") as f:
-            f.write(f"Папка: {title}\nОблако: {ctop}\n\n")
+            f.write(f"Папка: {title}\nОблако: {ctop}\n" + (f"{limited}\n" if limited else "") + "\n")
             for k, text in [("ok", "МОЖНО УДАЛИТЬ — в облаке целые"),
                             ("same", "  из них не через программу (в облаке по тому же пути такой же файл)")] + labels:
                 xs = ok if k == "ok" else same if k == "same" else groups[k]
